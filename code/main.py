@@ -2,70 +2,76 @@ import os
 import pandas as pd
 
 from ingest import ingest_novel
-from claim_extraction import extract_claims
 from retrieval import retrieve_evidence
 from contradiction_check import classify_stance
 from decision import make_final_decision
-from config import (
-    NOVEL_PATH,
-    BACKSTORY_PATH,
-    STORY_ID,
-    OUTPUT_CSV
-)
+from config import BOOKS_DIR, TEST_CSV, OUTPUT_CSV
+
+
+def normalize_book_name(name: str) -> str:
+    """
+    Normalizes book names to match filenames.
+    Example: 'The Count of Monte Cristo' -> 'The_Count_of_Monte_Cristo'
+    """
+    return name.replace(" ", "_")
 
 
 def main():
-    print("[INFO] Starting KDSH Track A pipeline...")
+    # ---- Safety check ----
+    if not os.getenv("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY not set in environment.")
 
-    # 1. Load novel
-    print("[INFO] Ingesting novel...")
-    vector_store = ingest_novel(NOVEL_PATH)
+    print("[INFO] Starting KDSH Track A pipeline (test set)...")
 
-    # 2. Load backstory
-    print("[INFO] Loading backstory...")
-    with open(BACKSTORY_PATH, "r", encoding="utf-8") as f:
-        backstory_text = f.read()
+    # Load test CSV
+    test_df = pd.read_csv(TEST_CSV)
+    results = []
 
-    # 3. Extract atomic claims
-    print("[INFO] Extracting claims from backstory...")
-    claims = extract_claims(backstory_text)
+    # Cache vector stores so each book is embedded once
+    vector_cache = {}
 
-    # 4. For each claim, retrieve evidence and classify stance
-    all_contradictions = []
+    for _, row in test_df.iterrows():
+        claim_id = row["id"]
+        book_name = row["book_name"]
+        backstory_claim = row["content"]
 
-    for claim in claims:
-        print(f"[INFO] Processing claim: {claim}")
+        book_file = f"{normalize_book_name(book_name)}.txt"
+        novel_path = os.path.join(BOOKS_DIR, book_file)
 
-        evidence_chunks = retrieve_evidence(vector_store, claim)
+        if not os.path.exists(novel_path):
+            raise FileNotFoundError(f"Missing book file: {novel_path}")
+
+        print(f"[INFO] Processing id={claim_id} | book='{book_name}'")
+
+        # Ingest (cached per book)
+        if book_name not in vector_cache:
+            vector_cache[book_name] = ingest_novel(novel_path)
+        vector_store = vector_cache[book_name]
+
+        # Single-claim evaluation (dataset rows are atomic)
+        contradictions = []
+        evidence_chunks = retrieve_evidence(vector_store, backstory_claim)
 
         for chunk in evidence_chunks:
-            stance = classify_stance(claim, chunk["text"])
-
+            stance = classify_stance(backstory_claim, chunk["text"])
             if stance == "CONTRADICT":
-                all_contradictions.append({
-                    "claim": claim,
-                    "evidence": chunk["text"]
-                })
+                contradictions.append(chunk)
 
-    # 5. Global decision (NO LLM HERE)
-    prediction = make_final_decision(all_contradictions)
+        prediction = make_final_decision(contradictions)
 
-    # 6. Write results.csv
-    print("[INFO] Writing results.csv...")
-    df = pd.DataFrame([{
-        "story_id": STORY_ID,
-        "prediction": prediction,
-        "rationale": (
-            "Contradiction detected between backstory and later narrative events"
-            if prediction == 0
-            else "No narrative constraints violated by the proposed backstory"
-        )
-    }])
+        results.append({
+            "story_id": claim_id,
+            "prediction": prediction,
+            "rationale": (
+                "Contradiction with established narrative constraints"
+                if prediction == 0
+                else "No contradiction found in the narrative"
+            )
+        })
 
-    df.to_csv(OUTPUT_CSV, index=False)
-
-    print("[INFO] Pipeline complete.")
-    print(df)
+    # Write results.csv
+    pd.DataFrame(results).to_csv(OUTPUT_CSV, index=False)
+    print(f"[INFO] Done. Wrote {OUTPUT_CSV} with {len(results)} rows.")
 
 
 if __name__ == "__main__":
